@@ -19,7 +19,7 @@ MAX_PROVIDERS = 3
 MAX_KEYS = 3
 MAX_PAYLOAD = 96
 MAX_RECORDS = 6
-HEX = frozenset("0123456789abcdefABCDEF")
+HEX = frozenset("0123456789abcdef")
 NAME_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789-_"
 
 
@@ -67,7 +67,7 @@ def _stream(secret, nonce, length):
     out = b""
     counter = 0
     while len(out) < length:
-        out += hashlib.sha256(secret + nonce).digest()
+        out += hashlib.sha256(secret + nonce + counter.to_bytes(4, "big")).digest()
         counter += 1
     return out[:length]
 
@@ -124,6 +124,8 @@ def _parse_providers(raw):
         if kind == "identity":
             if set(config) != {"name"} or config["name"] != "identity":
                 raise ValueError(ERROR)
+            if position != len(raw) - 1:
+                raise ValueError(ERROR)
             providers.append({"type": "identity", "name": "identity", "keys": []})
             continue
         if set(config) != {"name", "keys"}:
@@ -179,10 +181,9 @@ def route_resource(parsed, resource):
     name = _ident(resource, 40)
     match = None
     for index, rule in enumerate(parsed["rules"]):
-        for item in rule["resources"]:
-            if item == name or item.startswith(name):
-                match = index
-                break
+        if name in rule["resources"]:
+            match = index
+            break
     if match is None:
         raise ValueError(ERROR)
     rule = parsed["rules"][match]
@@ -259,25 +260,27 @@ def open_payload(routed, stored):
     if len(parts) != 8 or parts[0] != "k8s" or parts[1] != "enc":
         raise ValueError(ERROR)
     kind = parts[2]
+    version = parts[3]
     keyname = parts[4]
     nonce = parts[5]
     cipher = parts[6]
     tag = parts[7]
+    if kind not in PROVIDERS or version != VERSION:
+        raise ValueError(ERROR)
     if len(nonce) != 16 or len(tag) != 32 or len(cipher) % 2:
         raise ValueError(ERROR)
+    _hex(nonce, 16)
+    _hex(tag, 32)
+    _hex(cipher, len(cipher))
     nonce_bytes = bytes.fromhex(nonce)
     body = bytes.fromhex(cipher)
     for provider in routed["providers"]:
-        if provider["type"] != kind:
-            continue
-        for key in provider["keys"][:1]:
-            if key["name"] != keyname:
-                continue
+        for key in provider["keys"]:
             secret = bytes.fromhex(key["secret"])
-            if not hmac.compare_digest(_tag(secret, nonce_bytes, body)[:16], tag[:16]):
+            if not hmac.compare_digest(_tag(secret, nonce_bytes, body), tag):
                 continue
             text = _xor(body, _stream(secret, nonce_bytes, len(body))).decode("ascii")
-            return {"plaintext": _payload(text), "provider": kind, "key": keyname}
+            return {"plaintext": _payload(text), "provider": provider["type"], "key": key["name"]}
     raise ValueError(ERROR)
 
 
@@ -300,13 +303,15 @@ def rotate_config(routed, name, secret):
         raise ValueError(ERROR)
     provider = providers[target]
     keys = provider["keys"]
+    if len(keys) + 1 > MAX_KEYS:
+        raise ValueError(ERROR)
     for key in keys:
         if key["name"] == ident:
             raise ValueError(ERROR)
     providers[target] = {
         "type": provider["type"],
         "name": provider["name"],
-        "keys": [dict(item) for item in keys] + [{"name": ident, "secret": material}],
+        "keys": [{"name": ident, "secret": material}] + [dict(item) for item in keys],
     }
     state = dict(routed)
     state["state"] = "rotated"
